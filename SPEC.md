@@ -2,7 +2,7 @@ Here's a comprehensive prompt you can paste directly into Claude Code:
 
 ---
 
-**Build a Personal Life Dashboard — Habit Tracker, Finance Manager & Daily Planner**
+**Build a Daily Dashboard — Habit Tracker, Finance Manager & Daily Planner**
 
 ---
 

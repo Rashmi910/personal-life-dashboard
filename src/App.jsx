@@ -1,218 +1,40 @@
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useAuth } from './contexts/AuthContext'
+import AuthScreen from './screens/AuthScreen'
+import { EditSheet, Field } from './components'
+import { CalendarTab, ExpensesTab, HabitsTab, RingsTab, TasksTab, TodoTab } from './tabs'
+import {
+  C,
+  DEFAULT_HABITS,
+  DOW,
+  EXPENSE_CATS,
+  INCOME_SRCS,
+  PALETTE,
+  TABS,
+  dayBtn,
+  deleteBtn,
+  iconBtn,
+  inp,
+} from './constants'
+import { fmt, longDate, sanitizeData, uid } from './utils'
+import { cloudService } from './services/cloudService'
 
-/* ============================================================================
- * Personal Life Dashboard — single-file React app
- * Habit tracker · Calendar · Finance manager · To-Do (auto-rollover) · Task log
- * Persistence: localStorage. No backend. No external UI libraries.
- * ==========================================================================*/
+const CACHE_KEY = 'dashboard_cache_v1'
+const SYNC_QUEUE_KEY = 'dashboard_sync_queue_v1'
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024
+const CLOUD_SYNC_YEARS_BACK = 10
+const CLOUD_SYNC_YEARS_FORWARD = 1
+const CLOUD_RETRY_COUNT = 2
+const MAX_SYNC_QUEUE_ITEMS = 300
 
-// ---- Theme ----------------------------------------------------------------
-const C = {
-  bg: '#0a0e14',
-  card: '#111827',
-  border: '#1e2a3a',
-  text: '#e6edf3',
-  muted: '#6e7b8b',
-  label: '#8b9ab0',
-  green: '#34d399',
-  blue: '#38bdf8',
-  purple: '#a78bfa',
-  orange: '#f97316',
-  pink: '#f472b6',
-  yellow: '#fbbf24',
-  red: '#f87171',
-}
-const PALETTE = ['#34d399', '#38bdf8', '#a78bfa', '#f97316', '#f472b6', '#fbbf24', '#60a5fa', '#f87171']
-
-const KEY = 'dashboard_v1'
-
-const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
-const DOWF = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-const MONTHF = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
-
-const EXPENSE_CATS = [
-  { label: 'Food', emoji: '🍔' },
-  { label: 'Transport', emoji: '🚗' },
-  { label: 'Shopping', emoji: '🛍️' },
-  { label: 'Housing', emoji: '🏠' },
-  { label: 'Health', emoji: '💊' },
-  { label: 'Entertainment', emoji: '🎮' },
-  { label: 'Education', emoji: '📚' },
-  { label: 'Utilities', emoji: '💡' },
-  { label: 'Travel', emoji: '✈️' },
-  { label: 'Other', emoji: '💰' },
-]
-const INCOME_SRCS = [
-  { label: 'Salary', emoji: '💼' },
-  { label: 'Business', emoji: '🏢' },
-  { label: 'Freelance', emoji: '🎯' },
-  { label: 'Investment', emoji: '📈' },
-  { label: 'Gift', emoji: '🎁' },
-  { label: 'Other Income', emoji: '💰' },
-]
-const catEmoji = (label) => (EXPENSE_CATS.find((c) => c.label === label) || {}).emoji || '💰'
-const srcEmoji = (label) => (INCOME_SRCS.find((c) => c.label === label) || {}).emoji || '💰'
-
-const DEFAULT_HABITS = [
-  { name: '💧 Drink Water', freq: 'daily', color: '#38bdf8' },
-  { name: '🏃 Exercise', freq: [1, 3, 5], color: '#f97316' },
-  { name: '📖 Read 20 min', freq: 'daily', color: '#a78bfa' },
-  { name: '🧘 Meditate', freq: 'daily', color: '#34d399' },
-  { name: '🛌 Sleep by 11', freq: 'daily', color: '#f472b6' },
-]
-
-// ---- Helpers --------------------------------------------------------------
-const fmt = (date) => {
-  const y = date.getFullYear()
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}` // local date — avoids the UTC shift from toISOString()
-}
-const parseDate = (str) => {
-  const [y, m, d] = str.split('-').map(Number)
-  return new Date(y, m - 1, d)
-}
-const uid = () => Math.random().toString(36).slice(2, 9)
-
-const isTargetDay = (dateStr, freq) => {
-  const dow = parseDate(dateStr).getDay() // 0=Sun .. 6=Sat
-  if (freq === 'daily') return true
-  if (freq === 'weekdays') return dow >= 1 && dow <= 5
-  if (freq === 'weekends') return dow === 0 || dow === 6
-  if (Array.isArray(freq)) return freq.includes(dow)
-  return false
-}
-
-const friendlyDate = (dateStr) => {
-  const today = fmt(new Date())
-  const y = new Date()
-  y.setDate(y.getDate() - 1)
-  const yest = fmt(y)
-  if (dateStr === today) return 'Today'
-  if (dateStr === yest) return 'Yesterday'
-  const d = parseDate(dateStr)
-  return `${DOW[d.getDay()]}, ${d.getDate()} ${MON[d.getMonth()]}`
-}
-const longDate = (dateStr) => {
-  const d = parseDate(dateStr)
-  return `${DOWF[d.getDay()]}, ${d.getDate()} ${MONTHF[d.getMonth()]} ${d.getFullYear()}`
-}
-
-const getDaysInMonth = (y, m) => new Date(y, m + 1, 0).getDate()
-const getMonthDates = (y, m) => {
-  const n = getDaysInMonth(y, m)
-  const out = []
-  for (let d = 1; d <= n; d++) out.push(fmt(new Date(y, m, d)))
-  return out
-}
-
-const stripEmoji = (s) => s.replace(/^[^A-Za-z0-9]+/, '').trim() || s
-
-const money = (n) => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })
-const signed = (n) => (n < 0 ? '-' : '') + money(Math.abs(n))
-
-const freqLabel = (freq) => {
-  if (freq === 'daily') return 'Every day'
-  if (freq === 'weekdays') return 'Weekdays'
-  if (freq === 'weekends') return 'Weekends'
-  if (Array.isArray(freq)) return freq.length ? freq.map((d) => DOW[d]).join(' ') : 'No days'
-  return ''
-}
-
-// Streak: walk backwards from today. Skip non-scheduled days. Stop at the first
-// MISSED scheduled day. Today is exempt from "missed" (the day isn't over yet).
-const calcStreak = (habit, completions) => {
-  let streak = 0
-  const today = fmt(new Date())
-  const d = new Date()
-  for (let i = 0; i < 400; i++) {
-    const ds = fmt(d)
-    if (isTargetDay(ds, habit.freq)) {
-      if (completions[ds] && completions[ds][habit.id]) streak++
-      else if (ds !== today) break // today not-yet-done doesn't break the streak
-    }
-    d.setDate(d.getDate() - 1)
-  }
-  return streak
-}
-
-const habitMonthPct = (habit, completions, y, m) => {
-  const today = fmt(new Date())
-  const dates = getMonthDates(y, m).filter((ds) => ds <= today && isTargetDay(ds, habit.freq))
-  if (!dates.length) return 0
-  const done = dates.filter((ds) => completions[ds] && completions[ds][habit.id]).length
-  return Math.round((done / dates.length) * 100)
-}
-const overallMonthPct = (habits, completions, y, m) => {
-  const today = fmt(new Date())
-  let total = 0
-  let done = 0
-  habits.forEach((h) => {
-    const dates = getMonthDates(y, m).filter((ds) => ds <= today && isTargetDay(ds, h.freq))
-    total += dates.length
-    done += dates.filter((ds) => completions[ds] && completions[ds][h.id]).length
-  })
-  return total ? Math.round((done / total) * 100) : 0
-}
-const dayPct = (habits, completions, ds) => {
-  const scheduled = habits.filter((h) => isTargetDay(ds, h.freq))
-  if (!scheduled.length) return 0
-  const done = scheduled.filter((h) => completions[ds] && completions[ds][h.id]).length
-  return Math.round((done / scheduled.length) * 100)
-}
-
-// Validate an untrusted blob (stale localStorage, imported file) into the
-// expected shape. Malformed collections fall back to empty; malformed entries
-// are dropped. Never throws on objects (JSON.parse failures are the caller's).
-const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-const validFreq = (f) =>
-  f === 'daily' || f === 'weekdays' || f === 'weekends' || (Array.isArray(f) && f.every((d) => Number.isInteger(d) && d >= 0 && d <= 6))
-const validDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s)
-function sanitizeData(d) {
-  if (!isObj(d)) d = {}
-  const habits = (Array.isArray(d.habits) ? d.habits : [])
-    .filter((h) => isObj(h) && typeof h.id === 'string' && typeof h.name === 'string' && validFreq(h.freq))
-    .map((h) => ({ id: h.id, name: h.name, freq: h.freq, color: typeof h.color === 'string' ? h.color : PALETTE[0] }))
-  const completions = {}
-  if (isObj(d.completions)) {
-    Object.keys(d.completions).forEach((ds) => {
-      if (validDate(ds) && isObj(d.completions[ds])) completions[ds] = { ...d.completions[ds] }
-    })
-  }
-  const entry = (e, extra) =>
-    isObj(e) && typeof e.id === 'string' && Number(e.amount) > 0 && validDate(e.date)
-      ? { id: e.id, amount: Number(e.amount), note: typeof e.note === 'string' ? e.note : '', date: e.date, ...extra(e) }
-      : null
-  const expenses = (Array.isArray(d.expenses) ? d.expenses : [])
-    .map((e) => entry(e, (x) => ({ category: typeof x.category === 'string' ? x.category : 'Other' })))
-    .filter(Boolean)
-  const incomes = (Array.isArray(d.incomes) ? d.incomes : [])
-    .map((e) => entry(e, (x) => ({ source: typeof x.source === 'string' ? x.source : 'Other Income' })))
-    .filter(Boolean)
-  const todos = {}
-  if (isObj(d.todos)) {
-    Object.keys(d.todos).forEach((ds) => {
-      if (!validDate(ds) || !Array.isArray(d.todos[ds])) return
-      const list = d.todos[ds]
-        .filter((t) => isObj(t) && typeof t.id === 'string' && typeof t.text === 'string')
-        .map((t) => ({ id: t.id, text: t.text, done: !!t.done, ...(t.rolledFrom ? { rolledFrom: t.rolledFrom } : {}) }))
-      if (list.length) todos[ds] = list
-    })
-  }
-  const tasks = (Array.isArray(d.tasks) ? d.tasks : [])
-    .filter((t) => isObj(t) && typeof t.id === 'string' && typeof t.text === 'string' && validDate(t.date))
-    .map((t) => ({ id: t.id, text: t.text, date: t.date, ts: Number(t.ts) || 0 }))
-  return { habits, completions, expenses, incomes, todos, tasks }
-}
-
-function loadData() {
+function loadCachedData() {
   try {
-    const raw = localStorage.getItem(KEY)
-    if (raw) return sanitizeData(JSON.parse(raw))
-  } catch (e) {
-    /* fall through to defaults */
+    const cached = localStorage.getItem(CACHE_KEY)
+    if (cached) return sanitizeData(JSON.parse(cached))
+  } catch {
+    // Fall through to defaults.
   }
+
   return {
     habits: DEFAULT_HABITS.map((h) => ({ id: uid(), ...h })),
     completions: {},
@@ -223,960 +45,110 @@ function loadData() {
   }
 }
 
-// ---- Shared style objects -------------------------------------------------
-const card = { background: C.card, border: `1px solid ${C.border}`, borderRadius: 20, padding: 16, marginBottom: 14 }
-const pill = { fontSize: 12, fontWeight: 600, padding: '3px 10px', borderRadius: 20, border: `1px solid ${C.border}`, whiteSpace: 'nowrap' }
-const iconBtn = { background: 'transparent', border: 'none', cursor: 'pointer', fontSize: 16, opacity: 0.7, padding: 4, color: C.muted, lineHeight: 1 }
-const editBadge = { fontSize: 11, color: C.orange, background: C.orange + '22', padding: '3px 8px', borderRadius: 20, marginLeft: 8, fontWeight: 600 }
-const navBtn = { background: C.bg, border: `1px solid ${C.border}`, color: C.text, width: 34, height: 34, borderRadius: 8, fontSize: 18, cursor: 'pointer' }
-const smallBtn = { fontSize: 11, fontWeight: 600, padding: '4px 12px', borderRadius: 8, border: '1px solid', cursor: 'pointer' }
-const inp = { width: '100%', background: C.bg, border: `1px solid ${C.border}`, borderRadius: 8, padding: '11px 12px', color: C.text, fontSize: 15, outline: 'none' }
-const dayBtn = { width: 40, height: 36, borderRadius: 8, border: '1px solid', fontSize: 12, fontWeight: 600, cursor: 'pointer' }
-const deleteBtn = { width: '100%', background: C.red + '22', color: C.red, border: `1px solid ${C.red}55`, borderRadius: 8, padding: '11px', fontWeight: 600, fontSize: 14, cursor: 'pointer', marginTop: 8 }
-const miniTile = { borderRadius: 14, padding: '12px 6px', textAlign: 'center', border: `1px solid ${C.border}` }
-const tileLbl = { fontSize: 10, color: C.muted, letterSpacing: 0.5, fontWeight: 600 }
-const tileVal = { fontSize: 20, fontWeight: 700, marginTop: 4 }
-const entryRow = { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 0', borderBottom: `1px solid ${C.border}` }
-const tag = { fontSize: 10, fontWeight: 700, padding: '3px 7px', borderRadius: 6, letterSpacing: 0.5 }
-const addBtn = (color) => ({ background: color + '22', color, border: `1px solid ${color}55`, borderRadius: 8, padding: '7px 12px', fontWeight: 600, fontSize: 13, cursor: 'pointer' })
-
-// ===========================================================================
-// Shared components
-// ===========================================================================
-
-// Animated SVG arc ring. Animates 0 -> pct (ease-out cubic, 900ms). Re-triggers
-// whenever `pct` changes (pct is the effect dependency).
-function Ring({ pct, size = 120, stroke = 14, color = C.purple, bg = C.border, label }) {
-  const [anim, setAnim] = useState(0)
-  useEffect(() => {
-    const start = performance.now()
-    let raf
-    const tick = (now) => {
-      const t = Math.min(1, (now - start) / 900)
-      const eased = 1 - Math.pow(1 - t, 3)
-      setAnim(pct * eased)
-      if (t < 1) raf = requestAnimationFrame(tick)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [pct])
-
-  const r = (size - stroke) / 2
-  const circ = 2 * Math.PI * r
-  const off = circ * (1 - anim / 100)
-  return (
-    <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-      <div style={{ position: 'relative', width: size, height: size }}>
-        <svg width={size} height={size} style={{ transform: 'rotate(-90deg)' }}>
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={bg} strokeWidth={stroke} />
-          <circle
-            cx={size / 2}
-            cy={size / 2}
-            r={r}
-            fill="none"
-            stroke={color}
-            strokeWidth={stroke}
-            strokeDasharray={circ}
-            strokeDashoffset={off}
-            strokeLinecap="round"
-            style={{ filter: anim > 0.5 ? `drop-shadow(0 0 8px ${color}88)` : 'none' }}
-          />
-        </svg>
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: Math.max(11, size * 0.22),
-            fontWeight: 700,
-            color: C.text,
-          }}
-        >
-          {Math.round(anim)}%
-        </div>
-      </div>
-      {label && <div style={{ fontSize: 12, color: C.label }}>{label}</div>}
-    </div>
-  )
-}
-
-// Horizontal pill strip: today + 5 days back.
-function DateBar({ selected, onChange }) {
-  const today = fmt(new Date())
-  const days = []
-  for (let i = 5; i >= 0; i--) {
-    const d = new Date()
-    d.setDate(d.getDate() - i)
-    days.push(d)
+function loadSyncQueue() {
+  try {
+    const raw = localStorage.getItem(SYNC_QUEUE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((x) => x && typeof x === 'object' && typeof x.op === 'string' && x.payload && typeof x.payload === 'object')
+  } catch {
+    return []
   }
-  return (
-    <div style={{ display: 'flex', gap: 8, overflowX: 'auto', scrollbarWidth: 'none', paddingBottom: 2 }}>
-      {days.map((d) => {
-        const ds = fmt(d)
-        const isSel = ds === selected
-        const isToday = ds === today
-        return (
-          <button
-            key={ds}
-            onClick={() => onChange(ds)}
-            style={{
-              flexShrink: 0,
-              minWidth: 52,
-              padding: '8px 4px',
-              borderRadius: 14,
-              cursor: 'pointer',
-              textAlign: 'center',
-              background: isSel ? C.purple + '22' : 'transparent',
-              border: `1px solid ${isSel ? C.purple : C.border}`,
-              boxShadow: isSel ? `0 0 10px ${C.purple}55` : 'none',
-              color: isSel ? C.text : C.muted,
-            }}
-          >
-            <div style={{ fontSize: 11, opacity: 0.8 }}>{DOW[d.getDay()]}</div>
-            <div style={{ fontSize: 18, fontWeight: 700, color: isSel ? C.purple : C.text }}>{d.getDate()}</div>
-            {isToday && (
-              <div style={{ fontSize: 8, fontWeight: 700, color: C.purple, letterSpacing: 0.5 }}>TODAY</div>
-            )}
-          </button>
-        )
-      })}
-    </div>
-  )
 }
 
-function ProgressBar({ pct, color, over }) {
-  const fill = over ? C.red : color
-  return (
-    <div style={{ height: 10, background: C.bg, borderRadius: 20, overflow: 'hidden', border: `1px solid ${C.border}` }}>
-      <div
-        style={{
-          height: '100%',
-          width: Math.min(100, Math.max(0, pct)) + '%',
-          background: fill,
-          borderRadius: 20,
-          boxShadow: pct > 0 ? `0 0 8px ${fill}88` : 'none',
-          transition: 'width 0.4s ease',
-        }}
-      />
-    </div>
-  )
-}
-
-// Bottom-sheet modal. Slides up. Clicking the overlay closes it.
-function EditSheet({ title, onClose, onSave, children }) {
-  const [shown, setShown] = useState(false)
-  useEffect(() => {
-    const r = requestAnimationFrame(() => setShown(true))
-    return () => cancelAnimationFrame(r)
-  }, [])
-  const close = () => {
-    setShown(false)
-    setTimeout(onClose, 200)
-  }
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === 'Escape') close()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [])
-  return (
-    <div
-      onClick={close}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'rgba(0,0,0,0.6)',
-        display: 'flex',
-        alignItems: 'flex-end',
-        justifyContent: 'center',
-        zIndex: 100,
-        opacity: shown ? 1 : 0,
-        transition: 'opacity 0.2s',
-      }}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          background: C.card,
-          borderRadius: '20px 20px 0 0',
-          border: `1px solid ${C.border}`,
-          width: '100%',
-          maxWidth: 480,
-          maxHeight: '82vh',
-          overflowY: 'auto',
-          padding: 20,
-          transform: shown ? 'translateY(0)' : 'translateY(100%)',
-          transition: 'transform 0.25s cubic-bezier(.2,.8,.2,1)',
-        }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-          <div style={{ fontWeight: 700, fontSize: 18, color: C.text }}>{title}</div>
-          <button onClick={close} aria-label="Close" style={{ ...iconBtn, fontSize: 24, opacity: 1 }}>
-            ×
-          </button>
-        </div>
-        {children}
-        <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
-          <button
-            onClick={close}
-            style={{ flex: 1, background: 'transparent', border: `1px solid ${C.border}`, color: C.label, borderRadius: 8, padding: '12px', fontWeight: 600, fontSize: 14, cursor: 'pointer' }}
-          >
-            Cancel
-          </button>
-          <button
-            onClick={onSave}
-            style={{ flex: 1, background: C.purple, border: 'none', color: '#0a0e14', borderRadius: 8, padding: '12px', fontWeight: 700, fontSize: 14, cursor: 'pointer' }}
-          >
-            Save
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-// Presentational label wrapper. (Inputs themselves are written inline in the
-// modal render so they are never remounted mid-typing.)
-function Field({ label, children }) {
-  return (
-    <div style={{ marginBottom: 14 }}>
-      <div style={{ fontSize: 12, color: C.label, marginBottom: 6, fontWeight: 600 }}>{label}</div>
-      {children}
-    </div>
-  )
-}
-
-function StatTile({ label, value, color }) {
-  return (
-    <div style={{ ...card, marginBottom: 0, padding: 14 }}>
-      <div style={{ fontSize: 11, color: C.muted, letterSpacing: 0.5, fontWeight: 600 }}>{label}</div>
-      <div style={{ fontSize: 24, fontWeight: 700, color, marginTop: 6 }}>{value}</div>
-    </div>
-  )
-}
-
-// 21-day completion heatmap for a habit.
-function Heatmap({ habit, completions, sel }) {
-  const days = []
-  for (let i = 20; i >= 0; i--) {
-    const d = new Date()
-    d.setDate(d.getDate() - i)
-    days.push(fmt(d))
-  }
-  return (
-    <div style={{ display: 'flex', gap: 3, marginTop: 6, flexWrap: 'wrap' }}>
-      {days.map((ds) => {
-        const target = isTargetDay(ds, habit.freq)
-        const done = completions[ds] && completions[ds][habit.id]
-        const bg = !target ? C.bg : done ? habit.color : C.border
-        return (
-          <div
-            key={ds}
-            title={friendlyDate(ds)}
-            style={{ width: 14, height: 14, borderRadius: 3, background: bg, border: ds === sel ? `1.5px solid ${C.purple}` : '1px solid transparent' }}
-          />
-        )
-      })}
-    </div>
-  )
-}
-
-// One habit row used across Rings / Calendar / Habits tabs.
-function HabitRow({ habit, ds, data, api, showHeatmap, showFreq }) {
-  const done = !!(data.completions[ds] && data.completions[ds][habit.id])
-  const now = new Date()
-  const y = now.getFullYear()
-  const m = now.getMonth()
-  const streak = useMemo(() => calcStreak(habit, data.completions), [habit, data.completions])
-  const mpct = useMemo(() => habitMonthPct(habit, data.completions, y, m), [habit, data.completions, y, m])
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 0', borderBottom: `1px solid ${C.border}` }}>
-      <button
-        onClick={() => api.toggleCompletion(habit.id, ds)}
-        aria-label={`${done ? 'Unmark' : 'Mark'} ${habit.name}`}
-        aria-pressed={done}
-        style={{
-          width: 30,
-          height: 30,
-          borderRadius: '50%',
-          flexShrink: 0,
-          cursor: 'pointer',
-          border: `2px solid ${habit.color}`,
-          background: done ? habit.color : 'transparent',
-          boxShadow: done ? `0 0 8px ${habit.color}88` : 'none',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          color: '#0a0e14',
-          fontWeight: 700,
-        }}
-      >
-        {done ? '✓' : ''}
-      </button>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ color: C.text, fontWeight: 500 }}>{habit.name}</div>
-        <div style={{ fontSize: 12, color: C.muted, marginTop: 2 }}>
-          {showFreq && <span>{freqLabel(habit.freq)} · </span>}🔥 {streak} day streak
-        </div>
-        {showHeatmap && <Heatmap habit={habit} completions={data.completions} sel={ds} />}
-      </div>
-      <div style={{ ...pill, color: habit.color, borderColor: habit.color + '55' }}>{mpct}%</div>
-      <button onClick={() => api.openEditor('habit', 'edit', habit)} aria-label={`Edit ${habit.name}`} style={iconBtn}>
-        ✏️
-      </button>
-    </div>
-  )
-}
-
-// ===========================================================================
-// Tab 1 — Rings
-// ===========================================================================
-function RingsTab({ data, sel, setSel, api }) {
-  const { habits, completions } = data
-  const now = new Date()
-  const todayStr = fmt(now)
-  const scheduled = habits.filter((h) => isTargetDay(sel, h.freq))
-  const doneCount = scheduled.filter((h) => completions[sel] && completions[sel][h.id]).length
-  const pct = scheduled.length ? Math.round((doneCount / scheduled.length) * 100) : 0
-
-  // Quick-stats grid always reflects TODAY, regardless of which day is selected
-  // for habit editing above. (Spec calls these "Today …" tiles.)
-  const todayHabitPct = dayPct(habits, completions, todayStr)
-  const todayTodoList = data.todos[todayStr] || []
-  const todayTodoPct = todayTodoList.length
-    ? Math.round((todayTodoList.filter((t) => t.done).length / todayTodoList.length) * 100)
-    : 0
-  const monthPct = overallMonthPct(habits, completions, now.getFullYear(), now.getMonth())
-  const todaySpend = data.expenses.filter((e) => e.date === todayStr).reduce((s, e) => s + Number(e.amount || 0), 0)
-
-  return (
-    <div>
-      <div style={card}>
-        <DateBar selected={sel} onChange={setSel} />
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', marginTop: 16 }}>
-          <Ring pct={pct} size={160} stroke={18} color={C.purple} />
-          <div style={{ color: C.label, marginTop: 8, fontSize: 14 }}>
-            {doneCount} of {scheduled.length} habits done
-          </div>
-        </div>
-      </div>
-
-      <div style={card}>
-        <div style={{ fontWeight: 700, marginBottom: 6, color: C.text }}>
-          Habits {sel !== todayStr && <span style={editBadge}>📅 {friendlyDate(sel)}</span>}
-        </div>
-        {scheduled.length === 0 && <div style={{ color: C.muted, fontSize: 14, paddingTop: 6 }}>No habits scheduled for this day.</div>}
-        {scheduled.map((h) => (
-          <HabitRow key={h.id} habit={h} ds={sel} data={data} api={api} />
-        ))}
-      </div>
-
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-        <StatTile label="TODAY HABITS" value={todayHabitPct + '%'} color={C.orange} />
-        <StatTile label="TODAY TO-DO" value={todayTodoPct + '%'} color={C.blue} />
-        <StatTile label="MONTH HABITS" value={monthPct + '%'} color={C.purple} />
-        <StatTile label="TODAY SPEND" value={money(todaySpend)} color={C.green} />
-      </div>
-    </div>
-  )
-}
-
-// ===========================================================================
-// Tab 2 — Calendar
-// ===========================================================================
-function CalCell({ ds, pct, future, isToday, isSel, onClick }) {
-  const num = Number(ds.split('-')[2])
-  const ringColor = pct === 100 ? C.green : pct >= 75 ? C.blue : pct >= 40 ? C.orange : pct > 0 ? C.pink : '#21262d'
-  const size = 36
-  const stroke = 3
-  const r = (size - stroke) / 2
-  const circ = 2 * Math.PI * r
-  const off = circ * (1 - pct / 100)
-  return (
-    <button
-      onClick={onClick}
-      disabled={future}
-      style={{
-        position: 'relative',
-        aspectRatio: '1 / 1',
-        background: isToday ? '#21262d' : isSel ? C.purple + '22' : 'transparent',
-        border: isToday ? '1px solid #30363d' : isSel ? `1px solid ${C.purple}` : '1px solid transparent',
-        borderRadius: 10,
-        cursor: future ? 'default' : 'pointer',
-        opacity: future ? 0.35 : 1,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 0,
-      }}
-    >
-      <svg width={size} height={size} style={{ position: 'absolute', left: '50%', top: '50%', transform: 'translate(-50%, -50%) rotate(-90deg)' }}>
-        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="#21262d" strokeWidth={stroke} />
-        {pct > 0 && (
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={ringColor} strokeWidth={stroke} strokeDasharray={circ} strokeDashoffset={off} strokeLinecap="round" />
-        )}
-      </svg>
-      <span style={{ fontSize: 13, color: C.text, zIndex: 1, fontWeight: isSel || isToday ? 700 : 400 }}>{num}</span>
-    </button>
-  )
-}
-
-function Legend() {
-  const items = [
-    ['100%', C.green],
-    ['75%+', C.blue],
-    ['40%+', C.orange],
-    ['>0%', C.pink],
-    ['0%', '#21262d'],
-  ]
-  return (
-    <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 14, justifyContent: 'center' }}>
-      {items.map(([l, c]) => (
-        <div key={l} style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: C.muted }}>
-          <span style={{ width: 10, height: 10, borderRadius: '50%', background: c, display: 'inline-block' }} />
-          {l}
-        </div>
-      ))}
-    </div>
-  )
-}
-
-function Calendar({ data, calY, calM, setCal, sel, setSel }) {
-  const today = new Date()
-  const todayStr = fmt(today)
-  const isCurrentMonth = calY === today.getFullYear() && calM === today.getMonth()
-  const firstDow = new Date(calY, calM, 1).getDay()
-  const dates = getMonthDates(calY, calM)
-  const cells = []
-  for (let i = 0; i < firstDow; i++) cells.push(null)
-  dates.forEach((ds) => cells.push(ds))
-
-  const prevMonth = () => {
-    const m = calM - 1
-    if (m < 0) setCal(calY - 1, 11)
-    else setCal(calY, m)
-  }
-  const nextMonth = () => {
-    if (isCurrentMonth) return
-    const m = calM + 1
-    if (m > 11) setCal(calY + 1, 0)
-    else setCal(calY, m)
-  }
-
-  return (
-    <div style={card}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-        <button onClick={prevMonth} style={navBtn}>
-          ‹
-        </button>
-        <div style={{ fontWeight: 700, color: C.text }}>
-          {MONTHF[calM]} {calY}
-        </div>
-        <button
-          onClick={nextMonth}
-          disabled={isCurrentMonth}
-          style={{ ...navBtn, opacity: isCurrentMonth ? 0.5 : 1, cursor: isCurrentMonth ? 'default' : 'pointer' }}
-        >
-          ›
-        </button>
-      </div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 4, marginBottom: 6 }}>
-        {DOW.map((d) => (
-          <div key={d} style={{ textAlign: 'center', fontSize: 11, color: C.muted }}>
-            {d}
-          </div>
-        ))}
-      </div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 4 }}>
-        {cells.map((ds, i) => {
-          if (!ds) return <div key={'b' + i} />
-          const future = ds > todayStr
-          return (
-            <CalCell
-              key={ds}
-              ds={ds}
-              pct={dayPct(data.habits, data.completions, ds)}
-              future={future}
-              isToday={ds === todayStr}
-              isSel={ds === sel}
-              onClick={() => {
-                if (!future) setSel(ds)
-              }}
-            />
-          )
-        })}
-      </div>
-      <Legend />
-    </div>
-  )
-}
-
-function CalendarTab({ data, sel, setSel, api, calY, calM, setCal }) {
-  const scheduled = data.habits.filter((h) => isTargetDay(sel, h.freq))
-  const pct = dayPct(data.habits, data.completions, sel)
-  return (
-    <div>
-      <Calendar data={data} calY={calY} calM={calM} setCal={setCal} sel={sel} setSel={setSel} />
-      <div style={card}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 14 }}>
-          <Ring pct={pct} size={72} stroke={9} color={C.purple} />
-          <div>
-            <div style={{ fontSize: 22, fontWeight: 700, color: C.text }}>{friendlyDate(sel)}</div>
-            <div style={{ fontSize: 13, color: C.muted }}>{longDate(sel)}</div>
-          </div>
-        </div>
-        {scheduled.length > 0 && (
-          <div style={{ display: 'flex', gap: 14, overflowX: 'auto', scrollbarWidth: 'none', paddingBottom: 8 }}>
-            {scheduled.map((h) => {
-              const done = !!(data.completions[sel] && data.completions[sel][h.id])
-              return (
-                <div key={h.id} style={{ flexShrink: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, minWidth: 72 }}>
-                  <Ring pct={done ? 100 : 0} size={62} stroke={7} color={h.color} />
-                  <div style={{ fontSize: 11, color: C.label, textAlign: 'center', maxWidth: 72, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {stripEmoji(h.name)}
-                  </div>
-                  <button
-                    onClick={() => api.toggleCompletion(h.id, sel)}
-                    style={{ ...smallBtn, background: done ? h.color : 'transparent', color: done ? '#0a0e14' : h.color, borderColor: h.color }}
-                  >
-                    {done ? '✓' : 'Mark'}
-                  </button>
-                </div>
-              )
-            })}
-          </div>
-        )}
-        <div style={{ marginTop: 8 }}>
-          {scheduled.length === 0 && <div style={{ color: C.muted, fontSize: 14 }}>No habits scheduled.</div>}
-          {scheduled.map((h) => (
-            <HabitRow key={h.id} habit={h} ds={sel} data={data} api={api} />
-          ))}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-// ===========================================================================
-// Tab 3 — Habits
-// ===========================================================================
-function HabitsTab({ data, sel, setSel, api, habitY, habitM, setHabitMonth }) {
-  const today = new Date()
-  const todayStr = fmt(today)
-  const opct = overallMonthPct(data.habits, data.completions, habitY, habitM)
-  const isCur = habitY === today.getFullYear() && habitM === today.getMonth()
-
-  const prev = () => {
-    const m = habitM - 1
-    if (m < 0) setHabitMonth(habitY - 1, 11)
-    else setHabitMonth(habitY, m)
-  }
-  const next = () => {
-    if (isCur) return
-    const m = habitM + 1
-    if (m > 11) setHabitMonth(habitY + 1, 0)
-    else setHabitMonth(habitY, m)
-  }
-
-  return (
-    <div>
-      <div style={card}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-          <button onClick={prev} style={navBtn}>
-            ‹
-          </button>
-          <div style={{ fontWeight: 700, color: C.text }}>
-            {MONTHF[habitM]} {habitY}
-          </div>
-          <button onClick={next} disabled={isCur} style={{ ...navBtn, opacity: isCur ? 0.5 : 1, cursor: isCur ? 'default' : 'pointer' }}>
-            ›
-          </button>
-        </div>
-        <div style={{ textAlign: 'center', fontSize: 13, color: C.label, marginBottom: 8 }}>Monthly Consistency</div>
-        <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 12 }}>
-          <Ring pct={opct} size={100} stroke={12} color={C.purple} />
-        </div>
-        {data.habits.length > 0 && (
-          <div style={{ display: 'flex', gap: 14, overflowX: 'auto', scrollbarWidth: 'none', paddingBottom: 8 }}>
-            {data.habits.map((h) => (
-              <div key={h.id} style={{ flexShrink: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, minWidth: 70 }}>
-                <Ring pct={habitMonthPct(h, data.completions, habitY, habitM)} size={65} stroke={7} color={h.color} />
-                <div style={{ fontSize: 11, color: C.label, textAlign: 'center', maxWidth: 70, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {stripEmoji(h.name)}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div style={card}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-          <div style={{ fontWeight: 700, color: C.text }}>
-            Habit Check-In {sel !== todayStr && <span style={editBadge}>📅 {friendlyDate(sel)}</span>}
-          </div>
-          <button onClick={() => api.openEditor('habit', 'add')} style={addBtn(C.purple)}>
-            + Habit
-          </button>
-        </div>
-        <DateBar selected={sel} onChange={setSel} />
-        <div style={{ marginTop: 10 }}>
-          {data.habits.length === 0 && <div style={{ color: C.muted, fontSize: 14 }}>No habits yet. Tap “+ Habit”.</div>}
-          {data.habits.map((h) => (
-            <HabitRow key={h.id} habit={h} ds={sel} data={data} api={api} showHeatmap showFreq />
-          ))}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-// ===========================================================================
-// Tab 4 — Expenses
-// ===========================================================================
-function ExpensesTab({ data, sel, setSel, api, expY, expM, setExpMonth }) {
-  const now = new Date()
-  const isCurMonth = expY === now.getFullYear() && expM === now.getMonth()
-  const ym = `${expY}-${String(expM + 1).padStart(2, '0')}`
-  const monthExp = data.expenses.filter((e) => e.date.slice(0, 7) === ym)
-  const monthInc = data.incomes.filter((e) => e.date.slice(0, 7) === ym)
-
-  const prevMonth = () => {
-    const m = expM - 1
-    if (m < 0) setExpMonth(expY - 1, 11)
-    else setExpMonth(expY, m)
-  }
-  const nextMonth = () => {
-    if (isCurMonth) return
-    const m = expM + 1
-    if (m > 11) setExpMonth(expY + 1, 0)
-    else setExpMonth(expY, m)
-  }
-  const totalExp = monthExp.reduce((s, e) => s + Number(e.amount || 0), 0)
-  const totalInc = monthInc.reduce((s, e) => s + Number(e.amount || 0), 0)
-  const balance = totalInc - totalExp
-  const expPctOfInc = totalInc > 0 ? Math.round((totalExp / totalInc) * 100) : totalExp > 0 ? 100 : 0
-
-  const catMap = {}
-  monthExp.forEach((e) => {
-    catMap[e.category] = (catMap[e.category] || 0) + Number(e.amount || 0)
-  })
-  const cats = Object.entries(catMap).sort((a, b) => b[1] - a[1])
-
-  const todayStr = fmt(now)
-  const dayInc = data.incomes.filter((e) => e.date === sel)
-  const dayExp = data.expenses.filter((e) => e.date === sel)
-  const dIn = dayInc.reduce((s, e) => s + Number(e.amount || 0), 0)
-  const dOut = dayExp.reduce((s, e) => s + Number(e.amount || 0), 0)
-
-  return (
-    <div>
-      <div style={card}>
-        <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
-          <button onClick={() => api.openEditor('income', 'add')} style={{ ...addBtn(C.green), flex: 1 }}>
-            + Income
-          </button>
-          <button onClick={() => api.openEditor('expense', 'add')} style={{ ...addBtn(C.blue), flex: 1 }}>
-            + Expense
-          </button>
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-          <button onClick={prevMonth} style={navBtn} aria-label="Previous month">
-            ‹
-          </button>
-          <div style={{ fontWeight: 700, color: C.text, fontSize: 14 }}>
-            {MONTHF[expM]} {expY}
-          </div>
-          <button
-            onClick={nextMonth}
-            disabled={isCurMonth}
-            aria-label="Next month"
-            style={{ ...navBtn, opacity: isCurMonth ? 0.5 : 1, cursor: isCurMonth ? 'default' : 'pointer' }}
-          >
-            ›
-          </button>
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 14 }}>
-          <div style={{ ...miniTile, background: C.green + '14' }}>
-            <div style={tileLbl}>INCOME</div>
-            <div style={{ ...tileVal, color: C.green }}>{money(totalInc)}</div>
-          </div>
-          <div style={{ ...miniTile, background: C.red + '14' }}>
-            <div style={tileLbl}>EXPENSES</div>
-            <div style={{ ...tileVal, color: C.orange }}>{money(totalExp)}</div>
-          </div>
-          <div style={{ ...miniTile, background: (balance >= 0 ? C.green : C.red) + '14' }}>
-            <div style={tileLbl}>BALANCE</div>
-            <div style={{ ...tileVal, color: balance >= 0 ? C.green : C.red }}>{signed(balance)}</div>
-          </div>
-        </div>
-        <ProgressBar pct={expPctOfInc} color={C.blue} over={expPctOfInc > 100} />
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6, fontSize: 12, color: C.muted }}>
-          <span>{expPctOfInc}% of income spent</span>
-          <span style={{ color: balance >= 0 ? C.green : C.red, fontWeight: 600 }}>{balance >= 0 ? '✓ Surplus' : '⚠ Deficit'}</span>
-        </div>
-        {cats.length > 0 && (
-          <div style={{ marginTop: 16 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: C.label, marginBottom: 10 }}>Categories</div>
-            {cats.map(([label, amt]) => {
-              const pc = totalExp ? Math.round((amt / totalExp) * 100) : 0
-              return (
-                <div key={label} style={{ marginBottom: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: C.text, marginBottom: 4 }}>
-                    <span>
-                      {catEmoji(label)} {label}
-                    </span>
-                    <span style={{ color: C.muted }}>
-                      {money(amt)} · {pc}%
-                    </span>
-                  </div>
-                  <ProgressBar pct={pc} color={C.blue} />
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </div>
-
-      <div style={card}>
-        <div style={{ fontWeight: 700, color: C.text, marginBottom: 10 }}>
-          Daily Entries {sel !== todayStr && <span style={editBadge}>📅 {friendlyDate(sel)}</span>}
-        </div>
-        <DateBar selected={sel} onChange={setSel} />
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, margin: '12px 0' }}>
-          <div style={{ ...miniTile, background: C.green + '14' }}>
-            <div style={tileLbl}>IN</div>
-            <div style={{ ...tileVal, color: C.green, fontSize: 18 }}>{money(dIn)}</div>
-          </div>
-          <div style={{ ...miniTile, background: C.red + '14' }}>
-            <div style={tileLbl}>OUT</div>
-            <div style={{ ...tileVal, color: C.orange, fontSize: 18 }}>{money(dOut)}</div>
-          </div>
-          <div style={{ ...miniTile, background: (dIn - dOut >= 0 ? C.green : C.red) + '14' }}>
-            <div style={tileLbl}>NET</div>
-            <div style={{ ...tileVal, color: dIn - dOut >= 0 ? C.green : C.red, fontSize: 18 }}>{signed(dIn - dOut)}</div>
-          </div>
-        </div>
-        {dayInc.length === 0 && dayExp.length === 0 && <div style={{ color: C.muted, fontSize: 14 }}>No entries for this day.</div>}
-        {dayInc.map((e) => (
-          <div key={e.id} style={entryRow}>
-            <span style={{ ...tag, background: C.green + '22', color: C.green }}>INCOME</span>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ color: C.text, fontSize: 14 }}>
-                {srcEmoji(e.source)} {e.source}
-              </div>
-              {e.note && <div style={{ fontSize: 12, color: C.muted }}>{e.note}</div>}
-            </div>
-            <div style={{ color: C.green, fontWeight: 700 }}>+{money(e.amount)}</div>
-            <button onClick={() => api.openEditor('income', 'edit', e)} aria-label="Edit income entry" style={iconBtn}>
-              ✏️
-            </button>
-          </div>
-        ))}
-        {dayExp.map((e) => (
-          <div key={e.id} style={entryRow}>
-            <span style={{ fontSize: 18 }}>{catEmoji(e.category)}</span>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ color: C.text, fontSize: 14 }}>{e.category}</div>
-              {e.note && <div style={{ fontSize: 12, color: C.muted }}>{e.note}</div>}
-            </div>
-            <div style={{ color: C.orange, fontWeight: 700 }}>-{money(e.amount)}</div>
-            <button onClick={() => api.openEditor('expense', 'edit', e)} aria-label="Edit expense entry" style={iconBtn}>
-              ✏️
-            </button>
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-// ===========================================================================
-// Tab 5 — To-Do
-// ===========================================================================
-function TodoTab({ data, sel, setSel, api }) {
-  const today = fmt(new Date())
-  const list = data.todos[sel] || []
-  const done = list.filter((t) => t.done).length
-  const pct = list.length ? Math.round((done / list.length) * 100) : 0
-  const [text, setText] = useState('')
-
-  const submit = () => {
-    if (!text.trim()) return
-    api.quickAddTodo(sel, text)
-    setText('')
-  }
-
-  return (
-    <div style={card}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-        <div style={{ fontWeight: 700, color: C.text }}>
-          To-Do {sel !== today && <span style={editBadge}>📅 {friendlyDate(sel)}</span>}
-        </div>
-        <button onClick={() => api.openEditor('todo', 'add')} style={addBtn(C.blue)}>
-          + To-Do
-        </button>
-      </div>
-      <DateBar selected={sel} onChange={setSel} />
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, margin: '14px 0 4px' }}>
-        <div style={{ flex: 1 }}>
-          <ProgressBar pct={pct} color={C.blue} />
-        </div>
-        <div style={{ ...pill, color: C.blue, borderColor: C.blue + '55' }}>
-          {done}/{list.length} · {pct}%
-        </div>
-      </div>
-      {sel === today && (
-        <div style={{ display: 'flex', gap: 8, margin: '14px 0' }}>
-          <input
-            style={{ ...inp, flex: 1 }}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') submit()
-            }}
-            placeholder="Add a to-do…"
-          />
-          <button onClick={submit} style={{ ...addBtn(C.blue), padding: '0 18px' }}>
-            Add
-          </button>
-        </div>
-      )}
-      <div style={{ marginTop: 8 }}>
-        {list.length === 0 && <div style={{ color: C.muted, fontSize: 14 }}>Nothing here yet.</div>}
-        {list.map((t) => (
-          <div key={t.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '10px 0', borderBottom: `1px solid ${C.border}` }}>
-            <button
-              onClick={() => api.toggleTodo(sel, t.id)}
-              aria-label={`${t.done ? 'Unmark' : 'Mark'} ${t.text}`}
-              aria-pressed={t.done}
-              style={{
-                width: 24,
-                height: 24,
-                borderRadius: 6,
-                flexShrink: 0,
-                marginTop: 1,
-                border: `2px solid ${t.done ? C.blue : C.border}`,
-                background: t.done ? C.blue : 'transparent',
-                color: '#0a0e14',
-                cursor: 'pointer',
-                fontWeight: 700,
-                fontSize: 13,
-              }}
-            >
-              {t.done ? '✓' : ''}
-            </button>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ color: t.done ? C.muted : C.text, textDecoration: t.done ? 'line-through' : 'none', fontSize: 14 }}>{t.text}</div>
-              {t.rolledFrom && <div style={{ fontSize: 11, color: C.orange, marginTop: 2 }}>↩ Carried from {friendlyDate(t.rolledFrom)}</div>}
-            </div>
-            <button onClick={() => api.openEditor('todo', 'edit', { ...t, date: sel })} aria-label={`Edit ${t.text}`} style={iconBtn}>
-              ✏️
-            </button>
-            <button onClick={() => api.deleteTodo(sel, t.id)} aria-label={`Delete ${t.text}`} style={{ ...iconBtn, fontSize: 20 }}>
-              ×
-            </button>
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-// ===========================================================================
-// Tab 6 — Tasks
-// ===========================================================================
-function TasksTab({ data, sel, setSel, api }) {
-  const today = fmt(new Date())
-  const last6 = new Set()
-  for (let i = 0; i < 6; i++) {
-    const d = new Date()
-    d.setDate(d.getDate() - i)
-    last6.add(fmt(d))
-  }
-  const dayTasks = data.tasks.filter((t) => t.date === sel).sort((a, b) => b.ts - a.ts)
-  const older = data.tasks
-    .filter((t) => !last6.has(t.date))
-    .sort((a, b) => b.ts - a.ts)
-    .slice(0, 10)
-
-  return (
-    <div style={card}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-        <div style={{ fontWeight: 700, color: C.text }}>
-          Task Log {sel !== today && <span style={editBadge}>📅 {friendlyDate(sel)}</span>}
-        </div>
-        <button onClick={() => api.openEditor('task', 'add')} style={addBtn(C.yellow)}>
-          + Task
-        </button>
-      </div>
-      <DateBar selected={sel} onChange={setSel} />
-      <div style={{ marginTop: 12 }}>
-        {dayTasks.length === 0 && <div style={{ color: C.muted, fontSize: 14 }}>No tasks logged for this day.</div>}
-        {dayTasks.map((t) => (
-          <div key={t.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 0', borderBottom: `1px solid ${C.border}` }}>
-            <span style={{ fontSize: 16 }}>✅</span>
-            <div style={{ flex: 1, minWidth: 0, color: C.text, fontSize: 14 }}>{t.text}</div>
-            <button onClick={() => api.openEditor('task', 'edit', t)} aria-label={`Edit ${t.text}`} style={iconBtn}>
-              ✏️
-            </button>
-            <button onClick={() => api.deleteTask(t.id)} aria-label={`Delete ${t.text}`} style={{ ...iconBtn, fontSize: 20 }}>
-              ×
-            </button>
-          </div>
-        ))}
-      </div>
-      {older.length > 0 && (
-        <div style={{ marginTop: 18 }}>
-          <div style={{ fontSize: 13, fontWeight: 600, color: C.label, marginBottom: 8 }}>Older Tasks</div>
-          {older.map((t) => (
-            <div key={t.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: `1px solid ${C.border}`, opacity: 0.85 }}>
-              <span style={{ fontSize: 14 }}>✅</span>
-              <div style={{ flex: 1, minWidth: 0, fontSize: 13, color: C.label }}>{t.text}</div>
-              <span style={{ fontSize: 11, color: C.muted }}>{friendlyDate(t.date)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-// ===========================================================================
-// Header + Tab bar
-// ===========================================================================
-const TABS = [
-  ['🫧', 'Rings'],
-  ['📅', 'Calendar'],
-  ['🔄', 'Habits'],
-  ['💸', 'Expenses'],
-  ['✅', 'To-Do'],
-  ['📝', 'Tasks'],
-]
-
-// All data lives in localStorage, so a cleared cache wipes everything —
-// export/import is the user's only backup path.
-function Header({ data, onImport }) {
+function Header({ data, onImport, user, onLogout, onUpdateProfile }) {
   const today = fmt(new Date())
   const fileRef = useRef(null)
+  const profileRef = useRef(null)
+  const [showProfile, setShowProfile] = useState(false)
+  const [editingName, setEditingName] = useState('')
+  const [profileMsg, setProfileMsg] = useState('')
+  const [savingProfile, setSavingProfile] = useState(false)
+
+  const fallbackName = String(user?.email || 'Profile')
+    .split('@')[0]
+    .trim() || 'Profile'
+  const displayName = String(user?.user_metadata?.full_name || user?.user_metadata?.name || fallbackName).trim() || fallbackName
+  const initials = displayName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase())
+    .join('') || 'U'
+  const emailVerified = Boolean(user?.email_confirmed_at)
+
+  useEffect(() => {
+    if (!showProfile) return
+    setEditingName(displayName)
+    setProfileMsg('')
+  }, [showProfile, displayName])
+
+  useEffect(() => {
+    if (!showProfile) return
+
+    const onPointerDown = (event) => {
+      if (!profileRef.current?.contains(event.target)) {
+        setShowProfile(false)
+      }
+    }
+
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('touchstart', onPointerDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('touchstart', onPointerDown)
+    }
+  }, [showProfile])
+
+  const saveProfile = async () => {
+    const nextName = String(editingName || '').trim() || fallbackName
+    if (nextName === displayName) {
+      setProfileMsg('Display name is already up to date.')
+      return
+    }
+
+    setSavingProfile(true)
+    setProfileMsg('')
+    const result = await onUpdateProfile({ full_name: nextName })
+    setSavingProfile(false)
+
+    if (!result?.success) {
+      setProfileMsg(result?.error || 'Could not save your display name.')
+      return
+    }
+
+    setEditingName(nextName)
+    setProfileMsg('Display name saved.')
+  }
 
   const exportData = () => {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+    const payload = {
+      __meta: {
+        app: 'daily-dashboard',
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        userId: user?.id || null,
+      },
+      data,
+    }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `life-dashboard-backup-${today}.json`
+    a.download = `daily-dashboard-backup-${today}.json`
     a.click()
     URL.revokeObjectURL(url)
   }
 
   const importFile = (e) => {
     const file = e.target.files && e.target.files[0]
-    e.target.value = '' // allow re-selecting the same file
+    e.target.value = ''
     if (!file) return
+    if (file.size > MAX_IMPORT_BYTES) {
+      alert('Import failed: file is too large (max 2 MB).')
+      return
+    }
     const reader = new FileReader()
     reader.onload = () => {
       try {
@@ -1192,10 +164,10 @@ function Header({ data, onImport }) {
   return (
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 14 }}>
       <div>
-        <div style={{ fontSize: 24, fontWeight: 700, color: C.text }}>Life Dashboard</div>
+        <div style={{ fontSize: 24, fontWeight: 700, color: C.text }}>Daily Dashboard</div>
         <div style={{ fontSize: 13, color: C.muted }}>{longDate(today)}</div>
       </div>
-      <div style={{ display: 'flex', gap: 6 }}>
+      <div ref={profileRef} style={{ display: 'flex', gap: 6, alignItems: 'center', position: 'relative' }}>
         <button onClick={exportData} title="Export backup" aria-label="Export backup" style={{ ...iconBtn, fontSize: 15, border: `1px solid ${C.border}`, borderRadius: 8, padding: '6px 9px' }}>
           ⬇
         </button>
@@ -1203,6 +175,127 @@ function Header({ data, onImport }) {
           ⬆
         </button>
         <input ref={fileRef} type="file" accept="application/json,.json" onChange={importFile} style={{ display: 'none' }} />
+        <button
+          onClick={() => setShowProfile((v) => !v)}
+          title="Open profile"
+          aria-label="Open profile"
+          style={{
+            width: 36,
+            height: 36,
+            borderRadius: '50%',
+            border: `1px solid ${showProfile ? C.purple : C.border}`,
+            background: showProfile ? `${C.purple}22` : C.card,
+            color: C.text,
+            cursor: 'pointer',
+            fontSize: 12,
+            fontWeight: 700,
+            boxShadow: showProfile ? `0 0 12px ${C.purple}44` : 'none',
+          }}
+        >
+          {initials}
+        </button>
+        {showProfile && (
+          <div
+            style={{
+              position: 'absolute',
+              top: 44,
+              right: 0,
+              width: 280,
+              padding: 14,
+              borderRadius: 18,
+              border: `1px solid ${C.border}`,
+              background: C.card,
+              boxShadow: '0 14px 34px rgba(0,0,0,.35)',
+              zIndex: 20,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+              <div
+                style={{
+                  width: 42,
+                  height: 42,
+                  borderRadius: '50%',
+                  background: `${C.purple}22`,
+                  border: `1px solid ${C.purple}55`,
+                  display: 'grid',
+                  placeItems: 'center',
+                  color: C.text,
+                  fontWeight: 700,
+                }}
+              >
+                {initials}
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ color: C.text, fontSize: 14, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis' }}>{displayName}</div>
+                <div style={{ color: C.muted, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>{user?.email || 'No email'}</div>
+              </div>
+            </div>
+
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ fontSize: 12, color: C.label, marginBottom: 6 }}>Display name</div>
+              <input
+                value={editingName}
+                onChange={(e) => setEditingName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    saveProfile()
+                  }
+                }}
+                placeholder="What should we call you?"
+                style={{ ...inp, marginBottom: 8 }}
+              />
+              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
+                This name is shown in your profile and can be different from your email.
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+              <div style={{ fontSize: 12, color: C.label }}>Email status</div>
+              <div style={{ fontSize: 12, color: emailVerified ? C.green : C.orange, fontWeight: 600 }}>{emailVerified ? 'Verified' : 'Pending verification'}</div>
+            </div>
+
+            {profileMsg && (
+              <div style={{ marginBottom: 10, fontSize: 12, color: profileMsg.toLowerCase().includes('saved') ? C.green : C.orange }}>
+                {profileMsg}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                onClick={saveProfile}
+                disabled={savingProfile}
+                style={{
+                  flex: 1,
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: `1px solid ${C.purple}`,
+                  background: C.purple,
+                  color: '#0a0e14',
+                  cursor: savingProfile ? 'not-allowed' : 'pointer',
+                  fontWeight: 700,
+                  opacity: savingProfile ? 0.7 : 1,
+                }}
+              >
+                {savingProfile ? 'Saving…' : 'Save'}
+              </button>
+              <button
+                onClick={onLogout}
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: `1px solid ${C.border}`,
+                  background: C.bg,
+                  color: C.text,
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                }}
+              >
+                Sign out
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -1248,11 +341,60 @@ const sheetTitle = (ed) => {
   return `${verb} ${n}`
 }
 
-// ===========================================================================
-// App
-// ===========================================================================
-export default function App() {
-  const [data, setData] = useState(loadData)
+function mapCloudToLocal(habitsRows, completionRows, expenseRows, incomeRows, todoRows, taskRows) {
+  const habits = habitsRows.map((h) => ({ id: String(h.id), name: h.name, freq: h.freq, color: h.color }))
+
+  const completions = {}
+  completionRows.forEach((r) => {
+    if (!r.completed) return
+    const ds = String(r.completion_date)
+    const hid = String(r.habit_id)
+    if (!completions[ds]) completions[ds] = {}
+    completions[ds][hid] = true
+  })
+
+  const expenses = expenseRows.map((e) => ({
+    id: String(e.id),
+    amount: Number(e.amount),
+    category: e.category,
+    note: e.note || '',
+    date: String(e.expense_date),
+  }))
+
+  const incomes = incomeRows.map((e) => ({
+    id: String(e.id),
+    amount: Number(e.amount),
+    source: e.source,
+    note: e.note || '',
+    date: String(e.income_date),
+  }))
+
+  const todos = {}
+  todoRows.forEach((t) => {
+    const ds = String(t.todo_date)
+    if (!todos[ds]) todos[ds] = []
+    todos[ds].push({
+      id: String(t.id),
+      text: t.text,
+      done: !!t.done,
+      ...(t.rolled_from ? { rolledFrom: String(t.rolled_from) } : {}),
+    })
+  })
+
+  const tasks = taskRows.map((t) => ({
+    id: String(t.id),
+    text: t.text,
+    date: String(t.task_date),
+    ts: t.created_at ? new Date(t.created_at).getTime() : 0,
+  }))
+
+  return sanitizeData({ habits, completions, expenses, incomes, todos, tasks })
+}
+
+function DashboardApp({ user, onLogout, onUpdateProfile }) {
+  const [data, setData] = useState(loadCachedData)
+  const [syncWarning, setSyncWarning] = useState('')
+  const [syncQueue, setSyncQueue] = useState(loadSyncQueue)
   const [tab, setTab] = useState(0)
   const [todayStr, setTodayStr] = useState(() => fmt(new Date()))
   const [sel, setSel] = useState(todayStr)
@@ -1261,11 +403,296 @@ export default function App() {
   const [hm, setHmState] = useState({ y: now.getFullYear(), m: now.getMonth() })
   const [em, setEmState] = useState({ y: now.getFullYear(), m: now.getMonth() })
   const [editor, setEditor] = useState(null)
+  const syncQueueRef = useRef(syncQueue)
+  const flushingRef = useRef(false)
+  const seedAttemptedRef = useRef({})
 
-  // Keep "today" live. Without this, a tab left open past midnight keeps the
-  // old date everywhere (DateBar badge, quick-add target, rollover). Checked on
-  // focus/visibility + a 1-min interval; the state change re-renders the tree
-  // so every fmt(new Date()) downstream is recomputed too.
+  const cloudRange = (() => {
+    const current = new Date()
+    const start = new Date(current.getFullYear() - CLOUD_SYNC_YEARS_BACK, 0, 1)
+    const end = new Date(current.getFullYear() + CLOUD_SYNC_YEARS_FORWARD, 11, 31)
+    return { start: fmt(start), end: fmt(end) }
+  })()
+
+  useEffect(() => {
+    syncQueueRef.current = syncQueue
+    try {
+      localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(syncQueue))
+    } catch (e) {
+      console.error('Failed to persist sync queue:', e)
+    }
+  }, [syncQueue])
+
+  const enqueueSyncTask = (task) => {
+    setSyncQueue((prev) => {
+      const base = task.dedupeKey ? prev.filter((x) => x.dedupeKey !== task.dedupeKey) : prev
+      const next = [...base, task]
+      return next.slice(-MAX_SYNC_QUEUE_ITEMS)
+    })
+  }
+
+  const removeSyncTask = (taskId) => {
+    setSyncQueue((prev) => prev.filter((x) => x.id !== taskId))
+  }
+
+  const bumpSyncTaskFailure = (taskId, errMsg) => {
+    setSyncQueue((prev) => prev.map((x) => (x.id === taskId ? { ...x, failCount: (x.failCount || 0) + 1, lastError: errMsg || 'sync_failed' } : x)))
+  }
+
+  const reconcileCreatedId = (kind, tempId, serverId) => {
+    if (!tempId || !serverId || tempId === serverId) return
+    setData((prev) => {
+      if (kind === 'habit') {
+        const habits = prev.habits.map((h) => (h.id === tempId ? { ...h, id: serverId } : h))
+        const completions = {}
+        Object.keys(prev.completions).forEach((ds) => {
+          const day = { ...prev.completions[ds] }
+          if (day[tempId]) {
+            day[serverId] = day[tempId]
+            delete day[tempId]
+          }
+          completions[ds] = day
+        })
+        return { ...prev, habits, completions }
+      }
+
+      if (kind === 'expense') {
+        return { ...prev, expenses: prev.expenses.map((x) => (x.id === tempId ? { ...x, id: serverId } : x)) }
+      }
+
+      if (kind === 'income') {
+        return { ...prev, incomes: prev.incomes.map((x) => (x.id === tempId ? { ...x, id: serverId } : x)) }
+      }
+
+      if (kind === 'todo') {
+        const todos = {}
+        Object.keys(prev.todos).forEach((ds) => {
+          todos[ds] = (prev.todos[ds] || []).map((t) => (t.id === tempId ? { ...t, id: serverId } : t))
+        })
+        return { ...prev, todos }
+      }
+
+      if (kind === 'task') {
+        return { ...prev, tasks: prev.tasks.map((t) => (t.id === tempId ? { ...t, id: serverId } : t)) }
+      }
+
+      return prev
+    })
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const executeQueuedTask = async (task) => {
+    const p = task.payload || {}
+    switch (task.op) {
+      case 'toggleCompletion':
+        await cloudService.toggleCompletion(task.userId, p.habitId, p.ds, p.completed)
+        return null
+      case 'toggleTodo':
+        await cloudService.toggleTodo(task.userId, p.id, p.done)
+        return null
+      case 'deleteTodo':
+        await cloudService.deleteTodo(task.userId, p.id)
+        return null
+      case 'deleteTask':
+        await cloudService.deleteTask(task.userId, p.id)
+        return null
+      case 'createHabit':
+        if (p.isSeedDefault) {
+          const existing = await cloudService.getHabits(task.userId)
+          const match = existing.find((h) => String(h.name).trim().toLowerCase() === String(p.record?.name || '').trim().toLowerCase())
+          if (match) return { id: match.id }
+        }
+        return cloudService.createHabit(task.userId, p.record)
+      case 'updateHabit':
+        await cloudService.updateHabit(task.userId, p.id, p.record)
+        return null
+      case 'deleteHabit':
+        await cloudService.deleteHabit(task.userId, p.id)
+        return null
+      case 'createExpense':
+        return cloudService.createExpense(task.userId, p.record)
+      case 'updateExpense':
+        await cloudService.updateExpense(task.userId, p.id, p.record)
+        return null
+      case 'deleteExpense':
+        await cloudService.deleteExpense(task.userId, p.id)
+        return null
+      case 'createIncome':
+        return cloudService.createIncome(task.userId, p.record)
+      case 'updateIncome':
+        await cloudService.updateIncome(task.userId, p.id, p.record)
+        return null
+      case 'deleteIncome':
+        await cloudService.deleteIncome(task.userId, p.id)
+        return null
+      case 'createTodo':
+        return cloudService.createTodo(task.userId, p.record)
+      case 'updateTodo':
+        await cloudService.updateTodo(task.userId, p.id, p.record)
+        return null
+      case 'createTask':
+        return cloudService.createTask(task.userId, p.record)
+      case 'updateTask':
+        await cloudService.updateTask(task.userId, p.id, p.record)
+        return null
+      default:
+        throw new Error(`Unknown queued operation: ${task.op}`)
+    }
+  }
+
+  const flushSyncQueue = async () => {
+    if (flushingRef.current || !user?.id) return
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return
+
+    const currentQueue = syncQueueRef.current.filter((t) => t.userId === user.id)
+    if (currentQueue.length === 0) return
+
+    flushingRef.current = true
+    try {
+      for (const task of currentQueue) {
+        try {
+          const res = await executeQueuedTask(task)
+
+          if (task.op === 'createHabit' && res?.id) reconcileCreatedId('habit', task.payload?.tempId, String(res.id))
+          if (task.op === 'createExpense' && res?.id) reconcileCreatedId('expense', task.payload?.tempId, String(res.id))
+          if (task.op === 'createIncome' && res?.id) reconcileCreatedId('income', task.payload?.tempId, String(res.id))
+          if (task.op === 'createTodo' && res?.id) reconcileCreatedId('todo', task.payload?.tempId, String(res.id))
+          if (task.op === 'createTask' && res?.id) reconcileCreatedId('task', task.payload?.tempId, String(res.id))
+
+          removeSyncTask(task.id)
+          setSyncWarning('')
+        } catch (e) {
+          bumpSyncTaskFailure(task.id, e?.message)
+          setSyncWarning('Some changes are queued for sync. Keep the app open while online.')
+          break
+        }
+      }
+    } finally {
+      flushingRef.current = false
+    }
+  }
+
+  const runCloudWithRetry = async (label, fn, queueTask, retries = CLOUD_RETRY_COUNT) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (queueTask) enqueueSyncTask(queueTask)
+      setSyncWarning('Offline: changes saved locally and queued for sync.')
+      return { ok: false, queued: true }
+    }
+
+    let attempt = 0
+    while (attempt <= retries) {
+      try {
+        const result = await fn()
+        if (syncWarning) setSyncWarning('')
+        return { ok: true, result }
+      } catch (e) {
+        if (attempt >= retries) {
+          console.error(`${label} failed after retries:`, e)
+          if (queueTask) enqueueSyncTask({ ...queueTask, lastError: e?.message || 'sync_failed' })
+          setSyncWarning('Some changes are queued for sync. Keep the app open while online.')
+          return { ok: false, queued: Boolean(queueTask) }
+        }
+        await sleep(300 * 2 ** attempt)
+      }
+      attempt += 1
+    }
+
+    return { ok: false, queued: false }
+  }
+
+  useEffect(() => {
+    const loadCloudData = async () => {
+      if (!user?.id) return
+      try {
+        const [habitsRows, completionRows, expenseRows, incomeRows, todoRows, taskRows] = await Promise.all([
+          cloudService.getHabits(user.id),
+          cloudService.getCompletions(user.id, cloudRange.start, cloudRange.end),
+          cloudService.getExpenses(user.id, cloudRange.start, cloudRange.end),
+          cloudService.getIncomes(user.id, cloudRange.start, cloudRange.end),
+          cloudService.getTodos(user.id, cloudRange.start, cloudRange.end),
+          cloudService.getTasks(user.id, cloudRange.start, cloudRange.end),
+        ])
+
+        const next = mapCloudToLocal(habitsRows, completionRows, expenseRows, incomeRows, todoRows, taskRows)
+        if (next.habits.length === 0) {
+          if (seedAttemptedRef.current[user.id]) {
+            return
+          }
+          seedAttemptedRef.current[user.id] = true
+
+          // Re-check cloud right before seed to avoid duplicate default insertion races.
+          const latestHabits = await cloudService.getHabits(user.id)
+          if (latestHabits.length > 0) {
+            const refreshed = mapCloudToLocal(latestHabits, completionRows, expenseRows, incomeRows, todoRows, taskRows)
+            setData(refreshed)
+            return
+          }
+
+          const seeded = {
+            ...next,
+            habits: DEFAULT_HABITS.map((h) => ({ id: uid(), ...h })),
+          }
+          setData(seeded)
+          seeded.habits.forEach((h) => {
+            const tempId = h.id
+            runCloudWithRetry(
+              'Seed habit',
+              () => cloudService.createHabit(user.id, h),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'createHabit',
+                payload: { tempId, record: { name: h.name, freq: h.freq, color: h.color }, isSeedDefault: true },
+                dedupeKey: `seedHabit:${user.id}:${String(h.name).trim().toLowerCase()}`,
+                createdAt: Date.now(),
+              },
+            ).then((res) => {
+              if (res?.ok && res.result?.id) {
+                reconcileCreatedId('habit', tempId, String(res.result.id))
+              }
+            })
+          })
+          return
+        }
+
+        setData(next)
+      } catch (e) {
+        console.error('Failed to load cloud data:', e)
+      }
+    }
+
+    loadCloudData()
+  }, [user?.id])
+
+  useEffect(() => {
+    if (!user?.id) return
+
+    const onOnline = () => {
+      flushSyncQueue()
+    }
+    const onFocus = () => {
+      flushSyncQueue()
+    }
+
+    window.addEventListener('online', onOnline)
+    window.addEventListener('focus', onFocus)
+    const iv = setInterval(() => flushSyncQueue(), 15_000)
+
+    flushSyncQueue()
+
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('focus', onFocus)
+      clearInterval(iv)
+    }
+  }, [user?.id])
+
+  useEffect(() => {
+    if (!user?.id) return
+    if (syncQueue.filter((t) => t.userId === user.id).length === 0) return
+    flushSyncQueue()
+  }, [syncQueue, user?.id])
+
   useEffect(() => {
     const check = () => {
       const t = fmt(new Date())
@@ -1281,8 +708,6 @@ export default function App() {
     }
   }, [])
 
-  // When the day flips, follow the selection to the new day (only if the user
-  // was sitting on "today") so quick-add etc. don't silently target yesterday.
   const prevTodayRef = useRef(todayStr)
   useEffect(() => {
     if (prevTodayRef.current !== todayStr) {
@@ -1292,42 +717,22 @@ export default function App() {
     }
   }, [todayStr])
 
-  // Persist on every change. Wrapped in try/catch because localStorage.setItem
-  // throws on quota-exceeded (esp. private browsing on Safari, ~5 MB cap).
-  // lastSavedRef skips redundant writes (e.g. echoing back a storage-event
-  // update we just received from another tab).
   const lastSavedRef = useRef(null)
   useEffect(() => {
-    try {
-      const json = JSON.stringify(data)
-      if (json === lastSavedRef.current) return
-      localStorage.setItem(KEY, json)
-      lastSavedRef.current = json
-    } catch (e) {
-      console.error('Dashboard: failed to persist to localStorage', e)
-    }
+    const timeout = setTimeout(() => {
+      try {
+        const json = JSON.stringify(data)
+        if (json === lastSavedRef.current) return
+        localStorage.setItem(CACHE_KEY, json)
+        lastSavedRef.current = json
+      } catch (e) {
+        console.error('Failed to cache data:', e)
+      }
+    }, 250)
+
+    return () => clearTimeout(timeout)
   }, [data])
 
-  // Cross-tab sync: another tab writing dashboard_v1 fires `storage` here
-  // (never in the writing tab). Without this, two open tabs silently clobber
-  // each other with last-write-wins.
-  useEffect(() => {
-    const onStorage = (e) => {
-      if (e.key !== KEY || !e.newValue) return
-      try {
-        lastSavedRef.current = e.newValue
-        setData(sanitizeData(JSON.parse(e.newValue)))
-      } catch {
-        /* ignore malformed writes */
-      }
-    }
-    window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
-  }, [])
-
-  // Auto-rollover: move incomplete to-dos from past days to today. Runs on
-  // mount and again whenever the day flips while the app stays open.
-  // Idempotent — re-running finds nothing left to move (id-dedup).
   useEffect(() => {
     setData((prev) => {
       const today = todayStr
@@ -1363,8 +768,8 @@ export default function App() {
   const setEm = (y, m) => setEmState({ y, m })
   const upd = (k, v) => setEditor((e) => ({ ...e, draft: { ...e.draft, [k]: v } }))
 
-  // ---- Data mutations -----------------------------------------------------
-  const toggleCompletion = (habitId, ds) =>
+  const toggleCompletion = (habitId, ds) => {
+    const completed = !Boolean(data.completions[ds]?.[habitId])
     setData((p) => {
       const day = { ...(p.completions[ds] || {}) }
       if (day[habitId]) delete day[habitId]
@@ -1375,26 +780,125 @@ export default function App() {
       return { ...p, completions }
     })
 
-  const toggleTodo = (ds, id) =>
+    if (user?.id) {
+      runCloudWithRetry(
+        'Sync completion',
+        () => cloudService.toggleCompletion(user.id, habitId, ds, completed),
+        {
+          id: uid(),
+          userId: user.id,
+          op: 'toggleCompletion',
+          payload: { habitId, ds, completed },
+          dedupeKey: `toggleCompletion:${habitId}:${ds}`,
+          createdAt: Date.now(),
+        },
+      )
+    }
+  }
+
+  const toggleTodo = (ds, id) => {
+    const nextDone = !Boolean((data.todos[ds] || []).find((t) => t.id === id)?.done)
     setData((p) => ({
       ...p,
       todos: { ...p.todos, [ds]: (p.todos[ds] || []).map((t) => (t.id === id ? { ...t, done: !t.done } : t)) },
     }))
 
-  const deleteTodo = (ds, id) =>
+    if (user?.id) {
+      runCloudWithRetry(
+        'Sync todo toggle',
+        () => cloudService.toggleTodo(user.id, id, nextDone),
+        {
+          id: uid(),
+          userId: user.id,
+          op: 'toggleTodo',
+          payload: { id, done: nextDone },
+          dedupeKey: `toggleTodo:${id}`,
+          createdAt: Date.now(),
+        },
+      )
+    }
+  }
+
+  const deleteTodo = (ds, id) => {
     setData((p) => ({ ...p, todos: { ...p.todos, [ds]: (p.todos[ds] || []).filter((t) => t.id !== id) } }))
+    if (user?.id) {
+      runCloudWithRetry(
+        'Delete todo',
+        () => cloudService.deleteTodo(user.id, id),
+        {
+          id: uid(),
+          userId: user.id,
+          op: 'deleteTodo',
+          payload: { id },
+          dedupeKey: `deleteTodo:${id}`,
+          createdAt: Date.now(),
+        },
+      )
+    }
+  }
 
   const quickAddTodo = (ds, text) => {
     if (!text.trim()) return
-    setData((p) => ({ ...p, todos: { ...p.todos, [ds]: [...(p.todos[ds] || []), { id: uid(), text: text.trim(), done: false }] } }))
+    const newId = uid()
+    setData((p) => ({ ...p, todos: { ...p.todos, [ds]: [...(p.todos[ds] || []), { id: newId, text: text.trim(), done: false }] } }))
+
+    if (user?.id) {
+      runCloudWithRetry(
+        'Create todo',
+        () => cloudService.createTodo(user.id, { text: text.trim(), done: false, todo_date: ds, rolled_from: null }),
+        {
+          id: uid(),
+          userId: user.id,
+          op: 'createTodo',
+          payload: {
+            tempId: newId,
+            record: { text: text.trim(), done: false, todo_date: ds, rolled_from: null },
+          },
+          createdAt: Date.now(),
+        },
+      ).then((res) => {
+        if (res?.ok && res.result?.id) {
+          reconcileCreatedId('todo', newId, String(res.result.id))
+        }
+      })
+    }
   }
 
-  const deleteTask = (id) => setData((p) => ({ ...p, tasks: p.tasks.filter((t) => t.id !== id) }))
+  const deleteTask = (id) => {
+    setData((p) => ({ ...p, tasks: p.tasks.filter((t) => t.id !== id) }))
+    if (user?.id) {
+      runCloudWithRetry(
+        'Delete task',
+        () => cloudService.deleteTask(user.id, id),
+        {
+          id: uid(),
+          userId: user.id,
+          op: 'deleteTask',
+          payload: { id },
+          dedupeKey: `deleteTask:${id}`,
+          createdAt: Date.now(),
+        },
+      )
+    }
+  }
 
   const importData = (parsed) => {
-    const clean = sanitizeData(parsed)
+    const payload = parsed && typeof parsed === 'object' && parsed.data ? parsed.data : parsed
+    const meta = parsed && typeof parsed === 'object' ? parsed.__meta : null
+
+    if (meta?.app && meta.app !== 'daily-dashboard') {
+      alert('Import failed: this backup file is from another app.')
+      return
+    }
+    if (meta?.userId && user?.id && meta.userId !== user.id) {
+      alert('Import blocked: backup belongs to a different account.')
+      return
+    }
+
+    const clean = sanitizeData(payload)
     const counts = `${clean.habits.length} habits, ${clean.expenses.length + clean.incomes.length} finance entries, ${Object.values(clean.todos).flat().length} to-dos, ${clean.tasks.length} tasks`
     if (!window.confirm(`Replace ALL current data with this backup?\n(${counts})`)) return
+    setSyncQueue((prev) => prev.filter((x) => x.userId !== user?.id))
     setData(clean)
   }
 
@@ -1413,42 +917,228 @@ export default function App() {
     setData((p) => {
       if (kind === 'habit') {
         if (!draft.name.trim()) return p
-        const rec = { id: id || uid(), name: draft.name.trim(), freq: draft.freq, color: draft.color }
-        return mode === 'add' ? { ...p, habits: [...p.habits, rec] } : { ...p, habits: p.habits.map((h) => (h.id === id ? rec : h)) }
+        const rec = { id: id || uid(), name: draft.name.trim(), freq: draft.freq, color: draft.color || PALETTE[0] }
+        const next = mode === 'add' ? { ...p, habits: [...p.habits, rec] } : { ...p, habits: p.habits.map((h) => (h.id === id ? rec : h)) }
+
+        if (user?.id) {
+          if (mode === 'add') {
+            const tempId = rec.id
+            runCloudWithRetry(
+              'Create habit',
+              () => cloudService.createHabit(user.id, rec),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'createHabit',
+                payload: { tempId, record: { name: rec.name, freq: rec.freq, color: rec.color } },
+                createdAt: Date.now(),
+              },
+            ).then((res) => {
+              if (res?.ok && res.result?.id) {
+                reconcileCreatedId('habit', tempId, String(res.result.id))
+              }
+            })
+          } else {
+            runCloudWithRetry(
+              'Update habit',
+              () => cloudService.updateHabit(user.id, id, rec),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'updateHabit',
+                payload: { id, record: { name: rec.name, freq: rec.freq, color: rec.color } },
+                dedupeKey: `updateHabit:${id}`,
+                createdAt: Date.now(),
+              },
+            )
+          }
+        }
+
+        return next
       }
+
       if (kind === 'expense') {
         if (!(Number(draft.amount) > 0)) return p
         const rec = { id: id || uid(), amount: Number(draft.amount), category: draft.category, note: (draft.note || '').trim(), date: draft.date }
-        return mode === 'add' ? { ...p, expenses: [...p.expenses, rec] } : { ...p, expenses: p.expenses.map((x) => (x.id === id ? rec : x)) }
+        const next = mode === 'add' ? { ...p, expenses: [...p.expenses, rec] } : { ...p, expenses: p.expenses.map((x) => (x.id === id ? rec : x)) }
+
+        if (user?.id) {
+          if (mode === 'add') {
+            const tempId = rec.id
+            runCloudWithRetry(
+              'Create expense',
+              () => cloudService.createExpense(user.id, { amount: rec.amount, category: rec.category, note: rec.note, expense_date: rec.date }),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'createExpense',
+                payload: { tempId, record: { amount: rec.amount, category: rec.category, note: rec.note, expense_date: rec.date } },
+                createdAt: Date.now(),
+              },
+            ).then((res) => {
+              if (res?.ok && res.result?.id) {
+                reconcileCreatedId('expense', tempId, String(res.result.id))
+              }
+            })
+          } else {
+            runCloudWithRetry(
+              'Update expense',
+              () => cloudService.updateExpense(user.id, id, { amount: rec.amount, category: rec.category, note: rec.note, expense_date: rec.date }),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'updateExpense',
+                payload: { id, record: { amount: rec.amount, category: rec.category, note: rec.note, expense_date: rec.date } },
+                dedupeKey: `updateExpense:${id}`,
+                createdAt: Date.now(),
+              },
+            )
+          }
+        }
+
+        return next
       }
+
       if (kind === 'income') {
         if (!(Number(draft.amount) > 0)) return p
         const rec = { id: id || uid(), amount: Number(draft.amount), source: draft.source, note: (draft.note || '').trim(), date: draft.date }
-        return mode === 'add' ? { ...p, incomes: [...p.incomes, rec] } : { ...p, incomes: p.incomes.map((x) => (x.id === id ? rec : x)) }
+        const next = mode === 'add' ? { ...p, incomes: [...p.incomes, rec] } : { ...p, incomes: p.incomes.map((x) => (x.id === id ? rec : x)) }
+
+        if (user?.id) {
+          if (mode === 'add') {
+            const tempId = rec.id
+            runCloudWithRetry(
+              'Create income',
+              () => cloudService.createIncome(user.id, { amount: rec.amount, source: rec.source, note: rec.note, income_date: rec.date }),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'createIncome',
+                payload: { tempId, record: { amount: rec.amount, source: rec.source, note: rec.note, income_date: rec.date } },
+                createdAt: Date.now(),
+              },
+            ).then((res) => {
+              if (res?.ok && res.result?.id) {
+                reconcileCreatedId('income', tempId, String(res.result.id))
+              }
+            })
+          } else {
+            runCloudWithRetry(
+              'Update income',
+              () => cloudService.updateIncome(user.id, id, { amount: rec.amount, source: rec.source, note: rec.note, income_date: rec.date }),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'updateIncome',
+                payload: { id, record: { amount: rec.amount, source: rec.source, note: rec.note, income_date: rec.date } },
+                dedupeKey: `updateIncome:${id}`,
+                createdAt: Date.now(),
+              },
+            )
+          }
+        }
+
+        return next
       }
+
       if (kind === 'todo') {
         if (!draft.text.trim()) return p
         const todos = { ...p.todos }
         if (id) {
-          // remove the existing item from wherever it lives (date may have changed)
           Object.keys(todos).forEach((d) => {
-            const f = todos[d].filter((t) => t.id !== id)
-            if (f.length !== todos[d].length) todos[d] = f
+            const filtered = todos[d].filter((t) => t.id !== id)
+            if (filtered.length !== todos[d].length) todos[d] = filtered
           })
         }
+
         const item = { id: id || uid(), text: draft.text.trim(), done: draft.done || false }
         if (draft.rolledFrom) item.rolledFrom = draft.rolledFrom
         todos[draft.date] = [...(todos[draft.date] || []), item]
+
+        if (user?.id) {
+          if (mode === 'add') {
+            const tempId = item.id
+            runCloudWithRetry(
+              'Create todo',
+              () => cloudService.createTodo(user.id, { text: item.text, done: item.done, todo_date: draft.date, rolled_from: item.rolledFrom || null }),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'createTodo',
+                payload: { tempId, record: { text: item.text, done: item.done, todo_date: draft.date, rolled_from: item.rolledFrom || null } },
+                createdAt: Date.now(),
+              },
+            ).then((res) => {
+              if (res?.ok && res.result?.id) {
+                reconcileCreatedId('todo', tempId, String(res.result.id))
+              }
+            })
+          } else {
+            runCloudWithRetry(
+              'Update todo',
+              () => cloudService.updateTodo(user.id, id, { text: item.text, done: item.done, todo_date: draft.date, rolled_from: item.rolledFrom || null }),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'updateTodo',
+                payload: { id, record: { text: item.text, done: item.done, todo_date: draft.date, rolled_from: item.rolledFrom || null } },
+                dedupeKey: `updateTodo:${id}`,
+                createdAt: Date.now(),
+              },
+            )
+          }
+        }
+
         return { ...p, todos }
       }
+
       if (kind === 'task') {
         if (!draft.text.trim()) return p
-        return mode === 'add'
+        const next = mode === 'add'
           ? { ...p, tasks: [...p.tasks, { id: uid(), text: draft.text.trim(), date: draft.date, ts: Date.now() }] }
           : { ...p, tasks: p.tasks.map((t) => (t.id === id ? { ...t, text: draft.text.trim(), date: draft.date } : t)) }
+
+        if (user?.id) {
+          if (mode === 'add') {
+            const newTask = next.tasks[next.tasks.length - 1]
+            const tempId = newTask.id
+            runCloudWithRetry(
+              'Create task',
+              () => cloudService.createTask(user.id, { text: newTask.text, task_date: newTask.date }),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'createTask',
+                payload: { tempId, record: { text: newTask.text, task_date: newTask.date } },
+                createdAt: Date.now(),
+              },
+            ).then((res) => {
+              if (res?.ok && res.result?.id) {
+                reconcileCreatedId('task', tempId, String(res.result.id))
+              }
+            })
+          } else {
+            runCloudWithRetry(
+              'Update task',
+              () => cloudService.updateTask(user.id, id, { text: draft.text.trim(), task_date: draft.date }),
+              {
+                id: uid(),
+                userId: user.id,
+                op: 'updateTask',
+                payload: { id, record: { text: draft.text.trim(), task_date: draft.date } },
+                dedupeKey: `updateTask:${id}`,
+                createdAt: Date.now(),
+              },
+            )
+          }
+        }
+
+        return next
       }
+
       return p
     })
+
     setEditor(null)
   }
 
@@ -1456,30 +1146,114 @@ export default function App() {
     const { kind, id } = editor
     const noun = { habit: 'habit (and its completion history)', expense: 'expense', income: 'income', todo: 'to-do', task: 'task' }[kind]
     if (!window.confirm(`Delete this ${noun}? This cannot be undone.`)) return
+
     setData((p) => {
       if (kind === 'habit') {
-        // also drop the habit's completion history so it doesn't linger as
-        // orphaned data forever
         const completions = {}
         Object.keys(p.completions).forEach((ds) => {
           const day = { ...p.completions[ds] }
           delete day[id]
           if (Object.keys(day).length) completions[ds] = day
         })
+
+        if (user?.id) {
+          runCloudWithRetry(
+            'Delete habit',
+            () => cloudService.deleteHabit(user.id, id),
+            {
+              id: uid(),
+              userId: user.id,
+              op: 'deleteHabit',
+              payload: { id },
+              dedupeKey: `deleteHabit:${id}`,
+              createdAt: Date.now(),
+            },
+          )
+        }
+
         return { ...p, habits: p.habits.filter((h) => h.id !== id), completions }
       }
-      if (kind === 'expense') return { ...p, expenses: p.expenses.filter((x) => x.id !== id) }
-      if (kind === 'income') return { ...p, incomes: p.incomes.filter((x) => x.id !== id) }
+
+      if (kind === 'expense') {
+        if (user?.id) {
+          runCloudWithRetry(
+            'Delete expense',
+            () => cloudService.deleteExpense(user.id, id),
+            {
+              id: uid(),
+              userId: user.id,
+              op: 'deleteExpense',
+              payload: { id },
+              dedupeKey: `deleteExpense:${id}`,
+              createdAt: Date.now(),
+            },
+          )
+        }
+        return { ...p, expenses: p.expenses.filter((x) => x.id !== id) }
+      }
+
+      if (kind === 'income') {
+        if (user?.id) {
+          runCloudWithRetry(
+            'Delete income',
+            () => cloudService.deleteIncome(user.id, id),
+            {
+              id: uid(),
+              userId: user.id,
+              op: 'deleteIncome',
+              payload: { id },
+              dedupeKey: `deleteIncome:${id}`,
+              createdAt: Date.now(),
+            },
+          )
+        }
+        return { ...p, incomes: p.incomes.filter((x) => x.id !== id) }
+      }
+
       if (kind === 'todo') {
         const todos = { ...p.todos }
         Object.keys(todos).forEach((d) => {
           todos[d] = todos[d].filter((t) => t.id !== id)
         })
+
+        if (user?.id) {
+          runCloudWithRetry(
+            'Delete todo',
+            () => cloudService.deleteTodo(user.id, id),
+            {
+              id: uid(),
+              userId: user.id,
+              op: 'deleteTodo',
+              payload: { id },
+              dedupeKey: `deleteTodo:${id}`,
+              createdAt: Date.now(),
+            },
+          )
+        }
         return { ...p, todos }
       }
-      if (kind === 'task') return { ...p, tasks: p.tasks.filter((t) => t.id !== id) }
+
+      if (kind === 'task') {
+        if (user?.id) {
+          runCloudWithRetry(
+            'Delete task',
+            () => cloudService.deleteTask(user.id, id),
+            {
+              id: uid(),
+              userId: user.id,
+              op: 'deleteTask',
+              payload: { id },
+              dedupeKey: `deleteTask:${id}`,
+              createdAt: Date.now(),
+            },
+          )
+        }
+        return { ...p, tasks: p.tasks.filter((t) => t.id !== id) }
+      }
+
       return p
     })
+
     setEditor(null)
   }
 
@@ -1487,11 +1261,21 @@ export default function App() {
 
   return (
     <div style={{ maxWidth: 480, margin: '0 auto', padding: '18px 14px 48px', minHeight: '100vh' }}>
-      <Header data={data} onImport={importData} />
+      <Header data={data} onImport={importData} user={user} onLogout={onLogout} onUpdateProfile={onUpdateProfile} />
+      {syncWarning && (
+        <div style={{ marginBottom: 12, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.orange}`, color: C.orange, background: `${C.orange}1A`, fontSize: 12 }}>
+          {syncWarning}
+        </div>
+      )}
+      {syncQueue.filter((x) => x.userId === user?.id).length > 0 && (
+        <div style={{ marginBottom: 12, fontSize: 12, color: C.label }}>
+          Pending sync: {syncQueue.filter((x) => x.userId === user?.id).length}
+        </div>
+      )}
       <TabBar tab={tab} setTab={setTab} />
 
       {tab === 0 && <RingsTab data={data} sel={sel} setSel={setSel} api={api} />}
-      {tab === 1 && <CalendarTab data={data} sel={sel} setSel={setSel} api={api} calY={cal.y} calM={cal.m} setCal={setCal} />}
+      {tab === 1 && <CalendarTab data={data} sel={sel} setSel={setSel} calY={cal.y} calM={cal.m} setCal={setCal} />}
       {tab === 2 && <HabitsTab data={data} sel={sel} setSel={setSel} api={api} habitY={hm.y} habitM={hm.m} setHabitMonth={setHm} />}
       {tab === 3 && <ExpensesTab data={data} sel={sel} setSel={setSel} api={api} expY={em.y} expM={em.m} setExpMonth={setEm} />}
       {tab === 4 && <TodoTab data={data} sel={sel} setSel={setSel} api={api} />}
@@ -1502,17 +1286,10 @@ export default function App() {
           {editor.kind === 'habit' && (
             <>
               <Field label="Name">
-                <input style={inp} value={editor.draft.name} onChange={(e) => upd('name', e.target.value)} placeholder="e.g. 🏃 Morning Run" autoFocus />
+                <input style={inp} value={editor.draft.name} onChange={(e) => upd('name', e.target.value)} placeholder="e.g. Morning Run" autoFocus />
               </Field>
               <Field label="Frequency">
-                <select
-                  style={inp}
-                  value={typeof editor.draft.freq === 'string' ? editor.draft.freq : 'custom'}
-                  onChange={(e) => {
-                    const v = e.target.value
-                    upd('freq', v === 'custom' ? [1, 2, 3, 4, 5] : v)
-                  }}
-                >
+                <select style={inp} value={typeof editor.draft.freq === 'string' ? editor.draft.freq : 'custom'} onChange={(e) => upd('freq', e.target.value === 'custom' ? [1, 2, 3, 4, 5] : e.target.value)}>
                   <option value="daily">Every Day</option>
                   <option value="weekdays">Weekdays</option>
                   <option value="weekends">Weekends</option>
@@ -1524,16 +1301,7 @@ export default function App() {
                   {DOW.map((d, i) => {
                     const on = editor.draft.freq.includes(i)
                     return (
-                      <button
-                        key={i}
-                        onClick={() => {
-                          const arr = editor.draft.freq.includes(i)
-                            ? editor.draft.freq.filter((x) => x !== i)
-                            : [...editor.draft.freq, i].sort((a, b) => a - b)
-                          upd('freq', arr)
-                        }}
-                        style={{ ...dayBtn, background: on ? C.purple : 'transparent', color: on ? '#0a0e14' : C.label, borderColor: on ? C.purple : C.border }}
-                      >
+                      <button key={i} onClick={() => upd('freq', on ? editor.draft.freq.filter((x) => x !== i) : [...editor.draft.freq, i].sort((a, b) => a - b))} style={{ ...dayBtn, background: on ? C.purple : 'transparent', color: on ? '#0a0e14' : C.label, borderColor: on ? C.purple : C.border }}>
                         {d}
                       </button>
                     )
@@ -1543,19 +1311,15 @@ export default function App() {
               <Field label="Color">
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                   {PALETTE.map((c) => (
-                    <button
-                      key={c}
-                      onClick={() => upd('color', c)}
-                      style={{ width: 32, height: 32, borderRadius: '50%', background: c, border: editor.draft.color === c ? '3px solid #fff' : '3px solid transparent', cursor: 'pointer' }}
-                    />
+                    <button key={c} onClick={() => upd('color', c)} style={{ width: 32, height: 32, borderRadius: '50%', background: c, border: editor.draft.color === c ? '3px solid #fff' : '3px solid transparent', cursor: 'pointer' }} />
                   ))}
                 </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
+                  <input type="color" value={editor.draft.color} onChange={(e) => upd('color', e.target.value)} aria-label="Pick custom habit color" style={{ width: 44, height: 32, border: `1px solid ${C.border}`, borderRadius: 6, background: C.bg, cursor: 'pointer' }} />
+                  <div style={{ fontSize: 12, color: C.label }}>Custom: {String(editor.draft.color || '').toUpperCase()}</div>
+                </div>
               </Field>
-              {editor.mode === 'edit' && (
-                <button onClick={deleteEditor} style={deleteBtn}>
-                  🗑 Delete Habit
-                </button>
-              )}
+              {editor.mode === 'edit' && <button onClick={deleteEditor} style={deleteBtn}>🗑 Delete Habit</button>}
             </>
           )}
 
@@ -1567,23 +1331,13 @@ export default function App() {
               <Field label="Category">
                 <select style={inp} value={editor.draft.category} onChange={(e) => upd('category', e.target.value)}>
                   {EXPENSE_CATS.map((c) => (
-                    <option key={c.label} value={c.label}>
-                      {c.emoji} {c.label}
-                    </option>
+                    <option key={c.label} value={c.label}>{c.emoji} {c.label}</option>
                   ))}
                 </select>
               </Field>
-              <Field label="Note">
-                <input style={inp} value={editor.draft.note} onChange={(e) => upd('note', e.target.value)} placeholder="Optional note" />
-              </Field>
-              <Field label="Date">
-                <input type="date" style={inp} value={editor.draft.date} max={fmt(new Date())} onChange={(e) => upd('date', e.target.value)} />
-              </Field>
-              {editor.mode === 'edit' && (
-                <button onClick={deleteEditor} style={deleteBtn}>
-                  🗑 Delete Expense
-                </button>
-              )}
+              <Field label="Note"><input style={inp} value={editor.draft.note} onChange={(e) => upd('note', e.target.value)} placeholder="Optional note" /></Field>
+              <Field label="Date"><input type="date" style={inp} value={editor.draft.date} max={fmt(new Date())} onChange={(e) => upd('date', e.target.value)} /></Field>
+              {editor.mode === 'edit' && <button onClick={deleteEditor} style={deleteBtn}>🗑 Delete Expense</button>}
             </>
           )}
 
@@ -1595,55 +1349,29 @@ export default function App() {
               <Field label="Source">
                 <select style={inp} value={editor.draft.source} onChange={(e) => upd('source', e.target.value)}>
                   {INCOME_SRCS.map((c) => (
-                    <option key={c.label} value={c.label}>
-                      {c.emoji} {c.label}
-                    </option>
+                    <option key={c.label} value={c.label}>{c.emoji} {c.label}</option>
                   ))}
                 </select>
               </Field>
-              <Field label="Note">
-                <input style={inp} value={editor.draft.note} onChange={(e) => upd('note', e.target.value)} placeholder="Optional note" />
-              </Field>
-              <Field label="Date">
-                <input type="date" style={inp} value={editor.draft.date} max={fmt(new Date())} onChange={(e) => upd('date', e.target.value)} />
-              </Field>
-              {editor.mode === 'edit' && (
-                <button onClick={deleteEditor} style={deleteBtn}>
-                  🗑 Delete Income
-                </button>
-              )}
+              <Field label="Note"><input style={inp} value={editor.draft.note} onChange={(e) => upd('note', e.target.value)} placeholder="Optional note" /></Field>
+              <Field label="Date"><input type="date" style={inp} value={editor.draft.date} max={fmt(new Date())} onChange={(e) => upd('date', e.target.value)} /></Field>
+              {editor.mode === 'edit' && <button onClick={deleteEditor} style={deleteBtn}>🗑 Delete Income</button>}
             </>
           )}
 
           {editor.kind === 'todo' && (
             <>
-              <Field label="To-Do">
-                <input style={inp} value={editor.draft.text} onChange={(e) => upd('text', e.target.value)} placeholder="What needs doing?" autoFocus />
-              </Field>
-              <Field label="Date">
-                <input type="date" style={inp} value={editor.draft.date} onChange={(e) => upd('date', e.target.value)} />
-              </Field>
-              {editor.mode === 'edit' && (
-                <button onClick={deleteEditor} style={deleteBtn}>
-                  🗑 Delete To-Do
-                </button>
-              )}
+              <Field label="To-Do"><input style={inp} value={editor.draft.text} onChange={(e) => upd('text', e.target.value)} placeholder="What needs doing?" autoFocus /></Field>
+              <Field label="Date"><input type="date" style={inp} value={editor.draft.date} onChange={(e) => upd('date', e.target.value)} /></Field>
+              {editor.mode === 'edit' && <button onClick={deleteEditor} style={deleteBtn}>🗑 Delete To-Do</button>}
             </>
           )}
 
           {editor.kind === 'task' && (
             <>
-              <Field label="Task">
-                <input style={inp} value={editor.draft.text} onChange={(e) => upd('text', e.target.value)} placeholder="What did you accomplish?" autoFocus />
-              </Field>
-              <Field label="Date">
-                <input type="date" style={inp} value={editor.draft.date} max={fmt(new Date())} onChange={(e) => upd('date', e.target.value)} />
-              </Field>
-              {editor.mode === 'edit' && (
-                <button onClick={deleteEditor} style={deleteBtn}>
-                  🗑 Delete Task
-                </button>
-              )}
+              <Field label="Task"><input style={inp} value={editor.draft.text} onChange={(e) => upd('text', e.target.value)} placeholder="What did you accomplish?" autoFocus /></Field>
+              <Field label="Date"><input type="date" style={inp} value={editor.draft.date} max={fmt(new Date())} onChange={(e) => upd('date', e.target.value)} /></Field>
+              {editor.mode === 'edit' && <button onClick={deleteEditor} style={deleteBtn}>🗑 Delete Task</button>}
             </>
           )}
         </EditSheet>
@@ -1651,3 +1379,22 @@ export default function App() {
     </div>
   )
 }
+
+export default function App() {
+  const { user, loading, signOut, updateProfile } = useAuth()
+
+  if (loading) {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '100vh', background: C.bg }}>
+        <div style={{ color: C.text }}>Loading...</div>
+      </div>
+    )
+  }
+
+  if (!user) {
+    return <AuthScreen />
+  }
+
+  return <DashboardApp user={user} onLogout={signOut} onUpdateProfile={updateProfile} />
+}
+
